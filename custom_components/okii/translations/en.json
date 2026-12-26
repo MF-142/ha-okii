@@ -1,0 +1,77 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add OKII Watch",
+        "description": "Enter the account and device credentials captured from the OKII app. Create one entry per watch; multiple accounts/watches each need their own entry.",
+        "data": {
+          "watch_id": "Watch ID (watchId)",
+          "account_id": "Account ID (accountId)",
+          "auth_id": "authId",
+          "device_id": "Phone device ID (deviceId)",
+          "mac": "MAC",
+          "machine_id": "machineId",
+          "n_device_id": "nDeviceId",
+          "regist_id": "registId",
+          "token": "Login token (JSON string)",
+          "device_name": "Display name (blank uses the watch nickname from the app)",
+          "scan_interval": "Polling interval (seconds)",
+          "app_device_name": "Request header Device-Name (phone model, default google-Pixel+4a)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reauthorize OKII Watch",
+        "description": "The token or device credentials expired. Update them and submit again.",
+        "data": {
+          "watch_id": "Watch ID (watchId)",
+          "account_id": "Account ID (accountId)",
+          "auth_id": "authId",
+          "device_id": "Phone device ID (deviceId)",
+          "mac": "MAC",
+          "machine_id": "machineId",
+          "n_device_id": "nDeviceId",
+          "regist_id": "registId",
+          "token": "Login token (JSON string)",
+          "device_name": "Display name",
+          "scan_interval": "Polling interval (seconds)",
+          "app_device_name": "Request header Device-Name (phone model, default google-Pixel+4a)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Connection failed: check the network or credentials",
+      "invalid_auth": "The server rejected these credentials (token may have expired)",
+      "unknown": "Unknown error"
+    },
+    "abort": {
+      "already_configured": "This watch has already been added",
+      "reauth_successful": "Reauthorization successful"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "OKII Watch Options",
+        "data": {
+          "scan_interval": "Polling interval (seconds)"
+        }
+      }
+    }
+  },
+  "services": {
+    "refresh": {
+      "name": "Refresh location",
+      "description": "Immediately re-fetch watch location and state without waiting for the polling interval.",
+      "fields": {
+        "entry_id": {
+          "name": "Config entry ID",
+          "description": "Refresh only the specified config entry; leave empty to refresh all loaded watches."
+        },
+        "device_id": {
+          "name": "Device ID",
+          "description": "Refresh only the watch mapped to this HA device; leave empty to refresh all loaded watches."
+        }
+      }
+    }
+  }
+}

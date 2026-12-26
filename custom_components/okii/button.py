@@ -1,16 +1,18 @@
-"""button 平台：主动刷新定位（对应 App 定位页的“更新”按钮）。"""
+"""button 平台：主动刷新定位、响铃找手表与停止响铃。"""
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
+import aiohttp
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.helpers.update_coordinator import CoordinatorEntity, UpdateFailed
 
-from . import OkiiCoordinator
-from .const import CONF_WATCH_ID, DOMAIN
+from . import OkiiApiError, OkiiCoordinator
+from .const import DOMAIN
 
 
 async def async_setup_entry(
@@ -30,14 +32,12 @@ class OkiiRefreshButton(CoordinatorEntity, ButtonEntity):
     _attr_has_entity_name = True
     _attr_name = "刷新定位"
 
-    def __init__(self, coordinator: OkiiCoordinator, entry: ConfigEntry) -> None:
+    def __init__(self, coordinator: OkiiCoordinator, _entry: ConfigEntry) -> None:
         super().__init__(coordinator)
-        self._entry = entry
 
     @property
     def unique_id(self) -> str:
-        wid = self._entry.data.get(CONF_WATCH_ID, self._entry.entry_id)
-        return f"{DOMAIN}_{wid}_refresh"
+        return f"{DOMAIN}_{self.coordinator.serial}_refresh"
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -48,6 +48,16 @@ class OkiiRefreshButton(CoordinatorEntity, ButtonEntity):
             raise HomeAssistantError("定位请求已提交，等待手表上报超时")
 
 
+async def _async_ring_action(api_call, action: str) -> None:
+    """把云端错误统一转成 HA 可读错误，避免前端只显示「未知错误」。"""
+    try:
+        await api_call()
+    except OkiiApiError as exc:
+        raise HomeAssistantError(f"{action}失败: {exc}") from exc
+    except (aiohttp.ClientError, TimeoutError, UpdateFailed) as exc:
+        raise HomeAssistantError(f"{action}失败: 与云端通信异常") from exc
+
+
 class OkiiRingButton(CoordinatorEntity, ButtonEntity):
     """让手表响铃（对应 App「找手表」页的播放声音）。"""
 
@@ -55,21 +65,19 @@ class OkiiRingButton(CoordinatorEntity, ButtonEntity):
     _attr_name = "响铃找手表"
     _attr_icon = "mdi:bullhorn"
 
-    def __init__(self, coordinator: OkiiCoordinator, entry: ConfigEntry) -> None:
+    def __init__(self, coordinator: OkiiCoordinator, _entry: ConfigEntry) -> None:
         super().__init__(coordinator)
-        self._entry = entry
 
     @property
     def unique_id(self) -> str:
-        wid = self._entry.data.get(CONF_WATCH_ID, self._entry.entry_id)
-        return f"{DOMAIN}_{wid}_ring"
+        return f"{DOMAIN}_{self.coordinator.serial}_ring"
 
     @property
     def device_info(self) -> DeviceInfo:
         return DeviceInfo(**self.coordinator.device_info)
 
     async def async_press(self) -> None:
-        await self.coordinator.api.async_play_sound()
+        await _async_ring_action(self.coordinator.api.async_play_sound, "响铃找手表")
 
 
 class OkiiStopRingButton(CoordinatorEntity, ButtonEntity):
@@ -79,18 +87,16 @@ class OkiiStopRingButton(CoordinatorEntity, ButtonEntity):
     _attr_name = "停止响铃"
     _attr_icon = "mdi:bell-off"
 
-    def __init__(self, coordinator: OkiiCoordinator, entry: ConfigEntry) -> None:
+    def __init__(self, coordinator: OkiiCoordinator, _entry: ConfigEntry) -> None:
         super().__init__(coordinator)
-        self._entry = entry
 
     @property
     def unique_id(self) -> str:
-        wid = self._entry.data.get(CONF_WATCH_ID, self._entry.entry_id)
-        return f"{DOMAIN}_{wid}_ring_stop"
+        return f"{DOMAIN}_{self.coordinator.serial}_ring_stop"
 
     @property
     def device_info(self) -> DeviceInfo:
         return DeviceInfo(**self.coordinator.device_info)
 
     async def async_press(self) -> None:
-        await self.coordinator.api.async_stop_sound()
+        await _async_ring_action(self.coordinator.api.async_stop_sound, "停止响铃")

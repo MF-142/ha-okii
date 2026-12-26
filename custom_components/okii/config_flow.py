@@ -1,4 +1,5 @@
-"""配置流：每个 entry 对应一只手表；同一账户多只手 / 多个账户各建一个 entry。"""
+"""配置流：每个 entry 对应一只手表；同一账户多只手表 / 多个账户各建一个 entry。"""
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 import logging
@@ -7,8 +8,10 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers import selector
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from . import OkiiApi, parse_watch_info
+from . import OkiiApi, extract_watch_fields, parse_watch_info
 from .const import (
     CONF_ACCOUNT_ID,
     CONF_APP_DEVICE_NAME,
@@ -39,7 +42,9 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
         vol.Required(CONF_MACHINE_ID): str,
         vol.Required(CONF_N_DEVICE_ID): str,
         vol.Required(CONF_REGIST_ID, default=0): vol.Coerce(int),
-        vol.Required(CONF_TOKEN): str,
+        vol.Required(CONF_TOKEN): selector.TextSelector(
+            selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+        ),
         vol.Optional(CONF_DEVICE_NAME, default=""): str,
         vol.Optional(CONF_APP_DEVICE_NAME, default=DEFAULT_APP_DEVICE_NAME): str,
         vol.Optional(CONF_SCAN_INTERVAL, default=DEFAULT_SCAN_INTERVAL): vol.All(
@@ -57,21 +62,31 @@ class OkiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         self._reauth_entry: config_entries.ConfigEntry | None = None
 
+    def _api(self, data: dict) -> OkiiApi:
+        return OkiiApi(data, session=async_get_clientsession(self.hass))
+
     async def async_step_user(self, user_input=None):
         errors: dict[str, str] = {}
         if user_input is not None:
             errors = await self._validate(user_input)
             if not errors:
-                payload = await self._safe_watch_info(user_input)
-                info = parse_watch_info(user_input, payload or {})
-                # 用出厂序列号去重：换绑/重登 watchId 可能变，serial 绑物理硬件
-                await self.async_set_unique_id(info.get("serial_number") or user_input[CONF_WATCH_ID])
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=info["name"],
-                    data=user_input,
-                    options={CONF_SCAN_INTERVAL: user_input.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)},
-                )
+                payload = await self._fetch_watch_info(user_input)
+                if payload is None:
+                    errors = {"base": "cannot_connect"}
+                else:
+                    info = parse_watch_info(user_input, payload)
+                    # 用出厂序列号去重：换绑/重登 watchId 可能变，serial 绑物理硬件
+                    await self.async_set_unique_id(info["serial_number"])
+                    self._abort_if_unique_id_configured()
+                    return self.async_create_entry(
+                        title=info["name"],
+                        data=user_input,
+                        options={
+                            CONF_SCAN_INTERVAL: user_input.get(
+                                CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
+                            )
+                        },
+                    )
         return self.async_show_form(
             step_id="user",
             data_schema=self.add_suggested_values_to_schema(STEP_USER_DATA_SCHEMA, user_input or {}),
@@ -101,26 +116,30 @@ class OkiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    @staticmethod
-    async def _validate(data: dict) -> dict[str, str]:
+    async def _validate(self, data: dict) -> dict[str, str]:
         """用给定凭据真实请求一次定位，确认可用。"""
         try:
-            payload = await OkiiApi(data).async_get_location()
+            payload = await self._api(data).async_get_location()
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.warning("校验小天才凭据失败: %s", exc)
+            _LOGGER.warning("校验小天才凭据失败: %s", type(exc).__name__)
             return {"base": "cannot_connect"}
         if not isinstance(payload, dict) or payload.get("code") != "000001":
             code = payload.get("code") if isinstance(payload, dict) else None
-            _LOGGER.warning("校验小天才凭据被拒: code=%s desc=%s", code, payload)
+            desc = payload.get("desc") if isinstance(payload, dict) else None
+            _LOGGER.warning("校验小天才凭据被拒: code=%s desc=%s", code, desc)
             return {"base": "invalid_auth"}
         return {}
 
-    @staticmethod
-    async def _safe_watch_info(data: dict) -> dict | None:
+    async def _fetch_watch_info(self, data: dict) -> dict | None:
+        """拉取手表档案；必须包含出厂序列号，否则不能创建条目。"""
         try:
-            return await OkiiApi(data).async_get_watch_info()
-        except Exception:  # noqa: BLE001
+            payload = await self._api(data).async_get_watch_info()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("获取手表档案失败: %s", type(exc).__name__)
             return None
+        if not isinstance(payload, dict) or not extract_watch_fields(payload).get("serial"):
+            return None
+        return payload
 
     @staticmethod
     @callback

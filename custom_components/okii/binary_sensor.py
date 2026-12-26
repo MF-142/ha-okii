@@ -1,4 +1,5 @@
 """binary_sensor 平台：是否在运动 / 是否在线 / 是否低电量。"""
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 from homeassistant.components.binary_sensor import (
@@ -12,7 +13,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import OkiiCoordinator
-from .const import CONF_WATCH_ID, DOMAIN
+from .const import DOMAIN
 
 
 async def async_setup_entry(
@@ -30,14 +31,12 @@ class _OkiiBinaryBase(CoordinatorEntity, BinarySensorEntity):
     _attr_has_entity_name = True
     _suffix = ""
 
-    def __init__(self, coordinator: OkiiCoordinator, entry: ConfigEntry) -> None:
+    def __init__(self, coordinator: OkiiCoordinator, _entry: ConfigEntry) -> None:
         super().__init__(coordinator)
-        self._entry = entry
 
     @property
     def unique_id(self) -> str:
-        wid = self._entry.data.get(CONF_WATCH_ID, self._entry.entry_id)
-        return f"{DOMAIN}_{wid}{self._suffix}"
+        return f"{DOMAIN}_{self.coordinator.serial}{self._suffix}"
 
     @property
     def device_info(self) -> DeviceInfo:

@@ -1,4 +1,5 @@
 """常量、坐标换算与 OKII 请求加密。"""
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 import base64

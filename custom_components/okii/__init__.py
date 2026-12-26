@@ -1,8 +1,9 @@
 """小天才手表（OKII）集成：HA 直连 OKII 服务器拉取定位/电量/状态。
 
 一个 config entry 对应一只手表；同一账户下多只手表 / 多个账户各建一个 entry。
-实体通过 device_info 归到同一台设备下。
+实体通过 device_info 归到同一台设备下，设备与实体的唯一身份均为出厂序列号 serial。
 """
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 import asyncio
@@ -10,12 +11,16 @@ import base64
 import json
 import logging
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, ServiceCall, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import slugify
@@ -69,6 +74,62 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["device_tracker", "sensor", "binary_sensor", "button", "number"]
 LOCATION_REPORT_TIMEOUT = 120
 LOCATION_REPORT_POLL_DELAYS = (4, 6, 10, 20, 20, 30, 25)
+MIN_LOCATION_REFRESH_INTERVAL = 60
+MAX_LOCATION_REFRESH_INTERVAL = 86400
+LOCATION_FIELDS = (
+    "latitude",
+    "longitude",
+    "gps_accuracy",
+    "position_time",
+    "wifi_aps",
+    "wifi_ap_count",
+)
+
+
+def clamp_location_refresh_interval(value: int) -> int:
+    """把主动定位间隔限制在合理范围内，避免 1 秒级高频请求。"""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_LOCATION_REFRESH_INTERVAL
+    return max(MIN_LOCATION_REFRESH_INTERVAL, min(MAX_LOCATION_REFRESH_INTERVAL, number))
+
+
+def merge_location_data(current: dict, location: dict) -> dict:
+    """合并轮询结果：本次定位缺失或更旧时，保留已缓存的较新位置。"""
+    current_time = current.get("position_time")
+    position_time = location.get("position_time")
+    if current_time and (position_time is None or current_time > position_time):
+        location = {
+            **location,
+            **{key: current.get(key) for key in LOCATION_FIELDS},
+            "position_time": current_time,
+        }
+    return location
+
+
+def build_unique_id_migrations(
+    entry_id: str, watch_id: str, serial: str, unique_ids: set[str]
+) -> dict[str, str]:
+    """把上游以 watchId / entry_id 为前缀的 unique_id 迁移成 serial 前缀。
+
+    只改 unique_id、不改 entity_id，因此已有的仪表盘与自动化引用保持不变。
+    """
+    if not serial or not watch_id or serial == watch_id:
+        return {}
+    old_prefix = f"{DOMAIN}_{watch_id}"
+    new_prefix = f"{DOMAIN}_{serial}"
+    migrations: dict[str, str] = {}
+    for uid in unique_ids:
+        if uid == f"{DOMAIN}_{entry_id}_location_refresh_interval":
+            target = f"{new_prefix}_location_refresh_interval"
+        elif uid.startswith(old_prefix):
+            target = new_prefix + uid[len(old_prefix):]
+        else:
+            continue
+        if target != uid and target not in unique_ids and target not in migrations.values():
+            migrations[uid] = target
+    return migrations
 
 
 class OkiiApiError(Exception):
@@ -82,9 +143,23 @@ class OkiiAuthError(Exception):
 class OkiiApi:
     """用一份账号+设备凭据访问 OKII 加密接口。"""
 
-    def __init__(self, data: dict, rsa_key: str | None = None) -> None:
+    def __init__(
+        self,
+        data: dict,
+        rsa_key: str | None = None,
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
         self.data = data
         self.rsa_key = rsa_key  # /rsa 下发的公钥；None 表示用内置兜底
+        self.session = session  # HA 共享会话；None 时临时创建（兼容独立脚本）
+
+    @asynccontextmanager
+    async def _session(self):
+        if self.session is not None:
+            yield self.session
+        else:
+            async with aiohttp.ClientSession() as session:
+                yield session
 
     def _build_body(self) -> str:
         d = self.data
@@ -134,7 +209,7 @@ class OkiiApi:
         headers = self._base_headers(nonce, eebbk_header_sign(base_url, body, nonce))
         headers["Content-Type"] = "application/json;charset=utf-8"
         headers["Base-Request-Param"] = aes_encrypt_ecb(body.encode(), nonce)
-        async with aiohttp.ClientSession() as session:
+        async with self._session() as session:
             async with session.get(url, headers=headers, timeout=20) as resp:
                 raw = await resp.read()
         return self._decode(raw, nonce)
@@ -146,7 +221,7 @@ class OkiiApi:
         headers = self._base_headers(nonce, eebbk_post_sign(base_url, common, post_body, nonce))
         headers["Content-Type"] = "application/json; charset=UTF-8"
         headers["Base-Request-Param"] = aes_encrypt_ecb(common.encode(), nonce)
-        async with aiohttp.ClientSession() as session:
+        async with self._session() as session:
             async with session.post(
                 url, headers=headers, data=aes_encrypt_gzip(post_body.encode(), nonce), timeout=20
             ) as resp:
@@ -312,7 +387,7 @@ def parse_watch_info(api_data: dict, payload: dict) -> dict:
     imei = (item.get("imei") or "").strip() or None
 
     name = (api_data.get(CONF_DEVICE_NAME) or item.get("name") or "").strip()
-    short_id = serial  # serial 本身 13 位，不再截断
+    short_id = serial
     if name and short_id:
         name = f"{name} ({short_id})"
 
@@ -344,18 +419,17 @@ class OkiiCoordinator(DataUpdateCoordinator):
             ),
         )
         self.entry = entry
-        self.api = OkiiApi(entry.data)
+        self.api = OkiiApi(entry.data, session=async_get_clientsession(hass))
         self.watch_info: dict = {}
+        self.serial: str | None = None
         self._location_request: asyncio.Task[bool] | None = None
         self._cancel_location_timer: CALLBACK_TYPE | None = None
-        # 先用 watchId 兜底；拉到手表档案后会被 parse_watch_info 覆盖成 serial
-        wid = entry.data.get(CONF_WATCH_ID, entry.entry_id)
+        # 临时兜底只用 entry_id，绝不用 watchId 冒充出厂序列号注册设备
         self.device_info: dict = {
-            "identifiers": {(DOMAIN, wid)},
-            "name": f"小天才 {wid[:8]}",
+            "identifiers": {(DOMAIN, entry.entry_id)},
+            "name": f"小天才 {entry.entry_id[:8]}",
             "manufacturer": "小天才",
             "model": "OKII Watch",
-            "serial_number": wid,
         }
 
     async def async_load_rsa_key(self) -> None:
@@ -363,25 +437,40 @@ class OkiiCoordinator(DataUpdateCoordinator):
         try:
             key = await self.api.async_get_rsa_key()
             if key:
-                self.api = OkiiApi(self.entry.data, rsa_key=key)
+                self.api = OkiiApi(
+                    self.entry.data, rsa_key=key, session=async_get_clientsession(self.hass)
+                )
                 _LOGGER.debug("已从 /rsa 获取 RSA 公钥")
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("获取 /rsa 公钥失败，使用内置兜底: %s", exc)
 
     async def async_load_device_info(self) -> None:
-        """启动时拉一次手表档案，用于设备注册（失败不影响主流程）。"""
-        try:
-            payload = await self.api.async_get_watch_info()
-            self.device_info = parse_watch_info(self.entry.data, payload)
-            self.watch_info = extract_watch_fields(payload)
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.debug("拉取手表档案失败，退回 watchId 作为设备标识: %s", exc)
+        """启动时拉一次手表档案，必须拿到出厂序列号，否则让 HA 重试。"""
+        for attempt in range(2):
+            try:
+                payload = await self.api.async_get_watch_info()
+                info = extract_watch_fields(payload)
+                serial = (info.get("serial") or "").strip()
+                if not serial:
+                    raise UpdateFailed("手表档案缺少出厂序列号 serial")
+                self.watch_info = info
+                self.serial = serial
+                self.device_info = parse_watch_info(self.entry.data, payload)
+                return
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 1:
+                    raise ConfigEntryNotReady(
+                        f"无法获取手表档案（序列号）: {type(exc).__name__}"
+                    ) from exc
+                await asyncio.sleep(1)
 
     @property
     def location_refresh_interval(self) -> int:
         """本设备的主动定位间隔，以秒计。"""
-        return self.entry.options.get(
-            CONF_LOCATION_REFRESH_INTERVAL, DEFAULT_LOCATION_REFRESH_INTERVAL
+        return clamp_location_refresh_interval(
+            self.entry.options.get(
+                CONF_LOCATION_REFRESH_INTERVAL, DEFAULT_LOCATION_REFRESH_INTERVAL
+            )
         )
 
     @callback
@@ -480,11 +569,7 @@ class OkiiCoordinator(DataUpdateCoordinator):
             state = await self._fetch_base_state()
             left = await self._fetch_left_state()
             # 定位回报可能先于这次轮询写入，保留已经收到的较新位置。
-            current = self.data or {}
-            current_time = current.get("position_time")
-            position_time = location["position_time"]
-            if current_time and position_time and current_time > position_time:
-                location = {key: current[key] for key in location if key in current}
+            location = merge_location_data(self.data or {}, location)
             return {**location, **state, **left}
         except UpdateFailed:
             raise
@@ -500,11 +585,14 @@ class OkiiCoordinator(DataUpdateCoordinator):
             data = {}
         lon = data.get("longitude") or data.get("lng")
         lat = data.get("latitude") or data.get("lat")
-        w_lon, w_lat = (
-            bd09_to_wgs84(float(lon), float(lat))
-            if (lon is not None and lat is not None)
-            else (None, None)
-        )
+        try:
+            w_lon, w_lat = (
+                bd09_to_wgs84(float(lon), float(lat))
+                if (lon is not None and lat is not None)
+                else (None, None)
+            )
+        except (TypeError, ValueError):
+            w_lon, w_lat = None, None
         create_time = data.get("createTime")
         position_time = (
             datetime.fromtimestamp(create_time / 1000, tz=timezone.utc) if create_time else None
@@ -560,20 +648,63 @@ class OkiiCoordinator(DataUpdateCoordinator):
         return {}
 
 
+@callback
+def _async_migrate_unique_ids(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: OkiiCoordinator
+) -> None:
+    """把上游 watchId / entry_id 形态的 unique_id 迁移为 serial 形态。"""
+    serial = coordinator.serial
+    watch_id = entry.data.get(CONF_WATCH_ID, "")
+    if not serial:
+        return
+    registry = er.async_get(hass)
+    entities = list(er.async_entries_for_config_entry(registry, entry.entry_id))
+    migrations = build_unique_id_migrations(
+        entry.entry_id,
+        watch_id,
+        serial,
+        {ent.unique_id for ent in entities if ent.unique_id},
+    )
+    if not migrations:
+        return
+    for ent in entities:
+        target = migrations.get(ent.unique_id or "")
+        if target:
+            registry.async_update_entity(ent.entity_id, new_unique_id=target)
+            _LOGGER.debug("迁移实体 unique_id: %s -> %s", ent.unique_id, target)
+
+
+async def _async_handle_refresh(hass: HomeAssistant, call: ServiceCall) -> None:
+    """刷新定位；支持按 entry_id / device_id 指定，未指定时刷新全部手表。"""
+    coordinators = list(hass.data.get(DOMAIN, {}).values())
+    entry_id = call.data.get("entry_id")
+    if entry_id:
+        coordinators = [c for c in coordinators if c.entry.entry_id == entry_id]
+    device_id = call.data.get("device_id")
+    if device_id:
+        device = dr.async_get(hass).async_get(device_id)
+        serials = {
+            ident[1] for ident in (device.identifiers if device else ()) if ident[0] == DOMAIN
+        }
+        coordinators = [c for c in coordinators if c.serial in serials]
+    if coordinators:
+        await asyncio.gather(*(c.async_request_refresh() for c in coordinators))
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = OkiiCoordinator(hass, entry)
     await coordinator.async_load_rsa_key()
     await coordinator.async_load_device_info()
+    _async_migrate_unique_ids(hass, entry, coordinator)
     await coordinator.async_config_entry_first_refresh()
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    first_entry = not domain_data
+    domain_data[entry.entry_id] = coordinator
+    if first_entry:
+        hass.services.async_register(DOMAIN, "refresh", lambda call: _async_handle_refresh(hass, call))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    async def _refresh(_call: ServiceCall) -> None:
-        """立即重新拉取云端的位置和状态。"""
-        await coordinator.async_request_refresh()
-
-    hass.services.async_register(DOMAIN, "refresh", _refresh)
     _async_prefix_entity_ids(hass, entry)
     entry.async_on_unload(coordinator.async_cancel_location_refresh)
     coordinator.async_schedule_location_refresh()
@@ -590,27 +721,19 @@ def _async_prefix_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """
     watch_id = entry.data.get(CONF_WATCH_ID, "")
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if coordinator is None:
+    if coordinator is None or not coordinator.serial:
         return
 
-    # 目标前缀：优先 serial（硬件唯一），拿不到才退回 watchId 前 8 位
-    serial = (coordinator.watch_info or {}).get("serial") or ""
-    target = slugify(serial) or slugify((coordinator.device_info or {}).get("serial_number") or "")
-    if not target:
-        target = watch_id[:8]
+    target = slugify(coordinator.serial)
     if not target:
         return
 
-    # 需要认得出的历史前缀：旧 watchId 前 8 位、设备名（含/不含括号后缀）
     full_name = coordinator.device_info.get("name") or ""
     old = {watch_id[:8], slugify(full_name), slugify(full_name.split(" (")[0])}
     old.discard("")
     old.discard(target)
-    # 必须按长度降序：否则 "wang_xin_chen" 会先于 "wang_xin_chen_1c6bf51d" 命中，
-    # 把 1c6bf51d 当成后缀留下来
+    # 必须按长度降序：否则 "wang_xin_chen" 会先于 "wang_xin_chen_1c6bf51d" 命中
     old = sorted(old, key=len, reverse=True)
-
-    from homeassistant.helpers import entity_registry as er
 
     registry = er.async_get(hass)
     for ent in list(er.async_entries_for_config_entry(registry, entry.entry_id)):

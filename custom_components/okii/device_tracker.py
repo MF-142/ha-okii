@@ -1,4 +1,5 @@
 """device_tracker 平台：以 WGS84 经纬度更新手表位置。"""
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 from homeassistant.components.device_tracker import TrackerEntity
@@ -9,7 +10,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import OkiiCoordinator
-from .const import CONF_WATCH_ID, DOMAIN
+from .const import DOMAIN
 
 
 async def async_setup_entry(
@@ -25,13 +26,12 @@ class OkiiTracker(CoordinatorEntity, TrackerEntity):
     _attr_has_entity_name = True
     _attr_name = None
 
-    def __init__(self, coordinator: OkiiCoordinator, entry: ConfigEntry) -> None:
+    def __init__(self, coordinator: OkiiCoordinator, _entry: ConfigEntry) -> None:
         super().__init__(coordinator)
-        self._entry = entry
 
     @property
     def unique_id(self) -> str:
-        return f"{DOMAIN}_{self._entry.data.get(CONF_WATCH_ID, self._entry.entry_id)}"
+        return f"{DOMAIN}_{self.coordinator.serial}"
 
     @property
     def device_info(self) -> DeviceInfo:

@@ -1,4 +1,5 @@
-"""sensor 平台：手表电量。"""
+"""sensor 平台：手表电量与设备档案。"""
+# SPDX-License-Identifier: AGPL-3.0-only
 from __future__ import annotations
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
@@ -10,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import OkiiCoordinator
-from .const import CONF_WATCH_ID, DOMAIN
+from .const import DOMAIN
 
 
 async def async_setup_entry(
@@ -29,14 +30,12 @@ class OkiiBattery(CoordinatorEntity, SensorEntity):
     _attr_native_unit_of_measurement = "%"
     _attr_state_class = "measurement"
 
-    def __init__(self, coordinator: OkiiCoordinator, entry: ConfigEntry) -> None:
+    def __init__(self, coordinator: OkiiCoordinator, _entry: ConfigEntry) -> None:
         super().__init__(coordinator)
-        self._entry = entry
 
     @property
     def unique_id(self) -> str:
-        wid = self._entry.data.get(CONF_WATCH_ID, self._entry.entry_id)
-        return f"{DOMAIN}_{wid}_battery"
+        return f"{DOMAIN}_{self.coordinator.serial}_battery"
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -75,14 +74,12 @@ class OkiiDeviceInfo(CoordinatorEntity, SensorEntity):
     _attr_name = "设备信息"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    def __init__(self, coordinator: OkiiCoordinator, entry: ConfigEntry) -> None:
+    def __init__(self, coordinator: OkiiCoordinator, _entry: ConfigEntry) -> None:
         super().__init__(coordinator)
-        self._entry = entry
 
     @property
     def unique_id(self) -> str:
-        wid = self._entry.data.get(CONF_WATCH_ID, self._entry.entry_id)
-        return f"{DOMAIN}_{wid}_device_info"
+        return f"{DOMAIN}_{self.coordinator.serial}_device_info"
 
     @property
     def device_info(self) -> DeviceInfo:

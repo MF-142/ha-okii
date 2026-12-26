@@ -1,5 +1,16 @@
 refresh:
   name: 刷新定位
-  description: 立即重新拉取手表位置与状态（不等轮询间隔）。
+  description: 立即重新拉取手表位置与状态（不等轮询间隔）。不指定目标时刷新全部已加载的手表。
   fields:
-    {}
+    entry_id:
+      name: 配置条目 ID
+      description: 只刷新指定的手表配置条目；留空则刷新全部已加载的手表。
+      required: false
+      selector:
+        text: {}
+    device_id:
+      name: 设备 ID
+      description: 只刷新指定 HA 设备对应的手表；留空则刷新全部已加载的手表。
+      required: false
+      selector:
+        device: {}
